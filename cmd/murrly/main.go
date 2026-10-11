@@ -37,6 +37,7 @@ import (
 	"github.com/tertiumorganum1/murrly/internal/picker"
 	"github.com/tertiumorganum1/murrly/internal/recorder"
 	"github.com/tertiumorganum1/murrly/internal/ruprofane"
+	"github.com/tertiumorganum1/murrly/internal/sttserver"
 	"github.com/tertiumorganum1/murrly/internal/transcriber"
 	"github.com/tertiumorganum1/murrly/internal/transcripthistory"
 	"github.com/tertiumorganum1/murrly/internal/tray"
@@ -202,6 +203,16 @@ func main() {
 			startParakeet = false
 		} else {
 			eng.UseParakeet(p)
+		}
+	}
+
+	// Optional local HTTP endpoint ([server] listen): other programs transcribe
+	// through the same engine switch, so they get the model picked in the tray
+	// and the same filtering, and the engines' inference locks queue them with
+	// F12 dictations. The profanity filter follows the tray toggle here too.
+	if cfg.Server.Listen != "" {
+		if _, serr := sttserver.Start(cfg.Server.Listen, eng, ruprofane.Filter); serr != nil {
+			log.Printf("sttserver: не запущен на %s: %v", cfg.Server.Listen, serr)
 		}
 	}
 

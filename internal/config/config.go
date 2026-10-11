@@ -17,6 +17,16 @@ type Config struct {
 	Audio   AudioConfig   `toml:"audio"`
 	Whisper WhisperConfig `toml:"whisper"`
 	Output  OutputConfig  `toml:"output"`
+	Server  ServerConfig  `toml:"server"`
+}
+
+// ServerConfig is the optional local HTTP endpoint (internal/sttserver) that
+// lets other programs transcribe with the model Murrly already has loaded.
+type ServerConfig struct {
+	// Listen is host:port for the endpoint, e.g. "127.0.0.1:8190". Empty
+	// (the default) keeps it off. Anything that can reach the address can
+	// use the recogniser, so keep it on loopback unless that is the intent.
+	Listen string `toml:"listen"`
 }
 
 type HotkeyConfig struct {
