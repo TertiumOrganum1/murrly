@@ -3,7 +3,7 @@
 // clone of upstream master, not a submodule, so anything edited inside it is
 // lost on the next re-clone; adding a whole new file instead of patching an
 // existing one means there are no context lines to drift and the copy is
-// idempotent. The .in suffix keeps it out of our own build — it belongs to the
+// idempotent. The .in suffix keeps it out of our own build - it belongs to the
 // binding's package, not to ours.
 //
 // Upstream's Whisper_init hardcodes whisper_context_default_params(), whose
@@ -33,4 +33,15 @@ func Whisper_init_with_gpu(path string, useGPU bool) *Context {
 		return (*Context)(ctx)
 	}
 	return nil
+}
+
+// SetSuppressNST toggles suppression of non-speech tokens at the logit level.
+func (p *Params) SetSuppressNST(v bool) {
+	p.suppress_nst = C.bool(v)
+}
+
+// Whisper_full_get_segment_no_speech_prob returns Whisper's no_speech_prob for
+// decoded segment index n.
+func (ctx *Context) Whisper_full_get_segment_no_speech_prob(n int) float32 {
+	return float32(C.whisper_full_get_segment_no_speech_prob((*C.struct_whisper_context)(ctx), C.int(n)))
 }

@@ -33,3 +33,19 @@ func TestMuchShorterPenalised(t *testing.T) {
 		t.Fatalf("truncated should not beat the full candidate")
 	}
 }
+
+func TestSpeakerTagHallucinationLosesToClean(t *testing.T) {
+	clean := "Так, а можешь себе как-то записать скилл для формирования вот таких опросников?"
+	halluc := "Михаил Барбардов, JR.: Так, а можешь себе как-то записать скилл для формирования вот таких опросников?"
+	if Score(halluc, clean) >= Score(clean, halluc) {
+		t.Fatalf("speaker-tag hallucination (%.2f) must score below clean (%.2f)", Score(halluc, clean), Score(clean, halluc))
+	}
+}
+
+func TestGuillemetDialogueHallucinationLosesToClean(t *testing.T) {
+	clean := "Я первоначально ее взял для смешанного русского с техническими терминами. Она очень много лажает."
+	halluc := "Я первоначально ее взял для смешанного русского с техническими терминами. «А что-то у нас есть?» Она очень много лажает."
+	if Score(halluc, clean) >= Score(clean, halluc) {
+		t.Fatalf("guillemet hallucination (%.2f) must score below clean (%.2f)", Score(halluc, clean), Score(clean, halluc))
+	}
+}

@@ -105,6 +105,12 @@ func Handler(tr Transcriber, post func(string) string) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"text": ""})
 			return
 		}
+		// A client that hung up while ffmpeg ran gets nothing from the answer;
+		// don't queue its audio in front of the next F12 dictation.
+		if err := r.Context().Err(); err != nil {
+			log.Printf("sttserver: client gone before recognition (%v), %.2fs dropped", err, audioSec)
+			return
+		}
 		text, err := tr.Transcribe(pcm)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

@@ -1,6 +1,7 @@
 package multiinfer
 
 import (
+	"sort"
 	"testing"
 
 	"github.com/tertiumorganum1/murrly/internal/crossjudge"
@@ -14,8 +15,6 @@ func TestScoreConfidenceMode(t *testing.T) {
 }
 
 func TestScoreHeuristicModeIsOurCrossScore(t *testing.T) {
-	// "Только наша метрика" must rank purely by our 7-criteria cross score —
-	// no hidden internal heuristic, and the confidence number is ignored.
 	text := "Мы обсуждаем Docker и Kubernetes."
 	if got := score(text, 0.42, ScoreHeuristic); got != crossjudge.Score(text, "") {
 		t.Errorf("heuristic mode = %.3f, want cross score %.3f", got, crossjudge.Score(text, ""))
@@ -23,13 +22,73 @@ func TestScoreHeuristicModeIsOurCrossScore(t *testing.T) {
 }
 
 func TestScoreCombinedUsesConfidence(t *testing.T) {
-	// Same text, higher confidence ⇒ higher combined score (confidence is
-	// half the blend).
 	text := "Мы обсуждаем Docker и Kubernetes."
 	low := score(text, 0.2, ScoreCombined)
 	high := score(text, 0.9, ScoreCombined)
 	if high <= low {
 		t.Errorf("combined should rise with confidence: low=%.3f high=%.3f", low, high)
+	}
+}
+
+func TestBatchConsensusDemotesHallucinatedInsertions(t *testing.T) {
+	for _, mode := range []ScoreMode{ScoreCombined, ScoreHeuristic} {
+		cands := []Candidate{
+			{
+				Index:      0,
+				Text:       "Михаил Барбардов, JR.: Так, а можешь себе как-то записать скилл для формирования вот таких опросников?",
+				Confidence: 0.75,
+			},
+			{
+				Index:      1,
+				Text:       "Так, а можешь себе как-то записать скилл для формирования вот таких опросников?",
+				Confidence: 0.93,
+			},
+			{
+				Index:      2,
+				Text:       "А можешь себе записать скилл для формирования таких опросников?",
+				Confidence: 0.86,
+			},
+		}
+		for i := range cands {
+			cands[i].Score = score(cands[i].Text, cands[i].Confidence, mode)
+		}
+		applyBatchConsensus(cands, mode)
+		sort.SliceStable(cands, func(a, b int) bool { return cands[a].Score > cands[b].Score })
+		if cands[0].Index != 1 {
+			t.Fatalf("mode %s: expected clean variant #1 first, got #%d (%q, score=%.3f)",
+				mode, cands[0].Index, cands[0].Text, cands[0].Score)
+		}
+	}
+}
+
+func TestBatchConsensusDemotesMidSentenceHallucination(t *testing.T) {
+	for _, mode := range []ScoreMode{ScoreCombined, ScoreHeuristic} {
+		cands := []Candidate{
+			{
+				Index:      0,
+				Text:       "Я взял ее для смешанного русского с техническими терминами. «А что-то у нас есть?» Она очень много лажает.",
+				Confidence: 0.85,
+			},
+			{
+				Index:      1,
+				Text:       "Я взял ее для смешанного русского с техническими терминами. Она очень много лажает. Следующий вопрос. У нас нет.",
+				Confidence: 0.81,
+			},
+			{
+				Index:      2,
+				Text:       "Я взял ее для смешанного русского с техническими терминами. Она очень много лажает.",
+				Confidence: 0.87,
+			},
+		}
+		for i := range cands {
+			cands[i].Score = score(cands[i].Text, cands[i].Confidence, mode)
+		}
+		applyBatchConsensus(cands, mode)
+		sort.SliceStable(cands, func(a, b int) bool { return cands[a].Score > cands[b].Score })
+		if cands[0].Index != 2 {
+			t.Fatalf("mode %s: expected clean variant #2 first, got #%d (%q, score=%.3f)",
+				mode, cands[0].Index, cands[0].Text, cands[0].Score)
+		}
 	}
 }
 

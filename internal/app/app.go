@@ -94,6 +94,7 @@ type Variant struct {
 const (
 	ModelWhisper  = "whisper"
 	ModelParakeet = "parakeet"
+	ModelGigaAM   = "gigaam"
 )
 
 // MultiTranscriber runs several inference variants over one sample and
@@ -297,7 +298,7 @@ const (
 	// step. Each Ctrl+F12 reprocess batch offsets its variants by
 	// round * count * step so batches don't overlap the same chunk
 	// alignments. Kept in sync with multiinfer.padStepSec by value.
-	multiReprocessStepSec = 1.5
+	multiReprocessStepSec = 0.45
 )
 
 func New(cfg Config) *App {

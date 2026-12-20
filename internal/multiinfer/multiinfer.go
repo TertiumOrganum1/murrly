@@ -21,20 +21,13 @@ import (
 
 const (
 	pcmSampleRateHz = 16000
-	// padLeadBaseSec — leading silence on every variant, including the
-	// first. Variant 1 runs with just this baseline (the "as-is" pass);
-	// later variants add padStepSec on top of it.
-	padLeadBaseSec = 1.25
-	// padStepSec — each further variant i adds i*padStepSec seconds of
-	// leading silence beyond the baseline (so variants run with 1.25,
-	// 2.75, 4.25, 5.75, … s of lead). Shifting speech within Whisper's
-	// 30 s window changes how it aligns and decodes, which is what gives
-	// the variants a chance to differ; a wider step spreads them more.
-	padStepSec = 1.5
-	// padTrailSec — fixed trailing pad on every variant. Guards the last
-	// word from the chunk boundary; identical across variants so it
-	// doesn't itself reduce diversity.
-	padTrailSec = 1.0
+	// padStepSec - шаг сдвига начальной тишины между проходами (0.00, 0.45, 0.90 с).
+	// 0.45 с = 45 мел-фреймов (~22 позиции энкодера): этого достаточно, чтобы
+	// вывести декодер из неудачного выравнивания на границах фреймов, но мало
+	// для того, чтобы Whisper принял паузу за вступительную заставку с титрами.
+	padStepSec = 0.45
+	// padTrailSec - короткий защитный хвост тишины против обрезки последнего слова.
+	padTrailSec = 0.45
 )
 
 // Candidate is one inference result with its scores.
@@ -170,11 +163,12 @@ func (r *Runner) Run(pcm []float32, leadOffsetSec float64) []Candidate {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	origDurSec := float64(len(pcm)) / pcmSampleRateHz
 	ranked := make([]Candidate, 0, r.count)
 	for i := 0; i < r.count; i++ {
 		lead := leadOffsetSec + float64(i)*padStepSec
 		padded := padPCM(pcm, lead, padTrailSec)
-		text, conf, err := r.session.Run(padded)
+		text, conf, err := r.session.RunWindow(padded, lead, lead+origDurSec)
 		if err != nil || text == "" {
 			continue
 		}
@@ -186,6 +180,7 @@ func (r *Runner) Run(pcm []float32, leadOffsetSec float64) []Candidate {
 			PadLeadSec: lead,
 		})
 	}
+	applyBatchConsensus(ranked, r.scoreMode)
 	sort.SliceStable(ranked, func(a, b int) bool {
 		return ranked[a].Score > ranked[b].Score
 	})

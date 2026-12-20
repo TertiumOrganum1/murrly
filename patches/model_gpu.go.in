@@ -1,5 +1,5 @@
 // Copied into third_party/whisper.cpp/bindings/go/pkg/whisper/model_gpu.go by
-// scripts/ensure-whisper-cpp.sh — see the header of patches/whisper_gpu.go.in
+// scripts/ensure-whisper-cpp.sh - see the header of patches/whisper_gpu.go.in
 // for why these arrive as new files rather than as a patch.
 //
 // It has to live inside the binding's own package: the cgo types it hands
@@ -17,7 +17,7 @@ import (
 
 // NewWithGPU is New with the compute backend chosen by the caller. useGPU
 // false loads the model onto the CPU even when the library was built with
-// CUDA — the backend is fixed at load time, so the choice cannot be revisited
+// CUDA - the backend is fixed at load time, so the choice cannot be revisited
 // without building a new model.
 func NewWithGPU(path string, useGPU bool) (Model, error) {
 	m := new(model)
@@ -31,4 +31,22 @@ func NewWithGPU(path string, useGPU bool) (Model, error) {
 	m.ctx = ctx
 	m.path = path
 	return m, nil
+}
+
+// TuneSpeechParams enables prompt carry-over across 30s decode windows and
+// non-speech token suppression without altering upstream Context interface.
+func TuneSpeechParams(c Context, carryInitialPrompt, suppressNST bool) {
+	if ctx, ok := c.(*context); ok {
+		ctx.params.SetCarryInitialPrompt(carryInitialPrompt)
+		ctx.params.SetSuppressNST(suppressNST)
+	}
+}
+
+// SegmentNoSpeechProb reports Whisper's estimated probability that segment n
+// contains no human speech.
+func SegmentNoSpeechProb(c Context, n int) float32 {
+	if ctx, ok := c.(*context); ok && ctx.model != nil && ctx.model.ctx != nil {
+		return ctx.model.ctx.Whisper_full_get_segment_no_speech_prob(n)
+	}
+	return 0
 }

@@ -9,15 +9,8 @@ import (
 )
 
 // Model is a loaded Whisper model, shareable across many Sessions.
-// Sessions created from one Model share its weights in VRAM — only the
-// per-session KV cache and compute buffers are duplicated. So N sessions
-// cost roughly (model + N * per-context) rather than N * full, which is
-// what makes multi-inference fit: large-v3 is ~3 GB of weights plus
-// ~0.6 GB per context, so 8 sessions land near 8 GB, not 29 GB.
-//
-// This is a separate, narrower API from Transcriber (which bundles one
-// model + one context + the fast-mode retry logic for the single-pass
-// path). Sessions are the building block for internal/multiinfer.
+// Sessions created from one Model share its weights in VRAM - only the
+// per-session KV cache and compute buffers are duplicated.
 type Model struct {
 	m whisper.Model
 }
@@ -36,19 +29,13 @@ func OpenModel(path string, useGPU bool) (*Model, error) {
 // used afterward.
 func (mm *Model) Close() error { return mm.m.Close() }
 
-// Session is a single inference context bound to a Model. Each holds its
-// own decoder state, so distinct Sessions can run concurrently on
-// different goroutines without sharing mutable inference state. (Whether
-// the underlying ggml-CUDA backend truly overlaps the GPU work is a
-// separate question — measured at runtime.)
+// Session is a single inference context bound to a Model.
 type Session struct {
 	ctx whisper.Context
 	mu  sync.Mutex
 }
 
-// NewSession allocates and configures an inference context from the
-// model. cfg supplies language, beam size, and initial prompt — the
-// same configuration the single-pass Transcriber applies.
+// NewSession allocates and configures an inference context from the model.
 func (mm *Model) NewSession(cfg Config) (*Session, error) {
 	ctx, err := mm.m.NewContext()
 	if err != nil {
@@ -60,12 +47,29 @@ func (mm *Model) NewSession(cfg Config) (*Session, error) {
 	return &Session{ctx: ctx}, nil
 }
 
-// Run does one inference pass over the PCM and returns the post-processed
-// text plus a confidence score in [0,1] — the mean per-token probability
-// reported by Whisper across all segments. Confidence is a weak signal on
-// its own (the model can be confidently wrong on fast-mode output), so
-// callers combine it with a textual heuristic.
+// Run does one inference pass over unpadded PCM and returns the post-processed
+// text plus a confidence score in [0,1].
 func (s *Session) Run(pcm []float32) (text string, confidence float64, err error) {
+	return s.RunWindow(pcm, 0, 0)
+}
+
+/*
+RunWindow выполняет декодирование буфера со сдвигом и отсекает фантомные
+сегменты, сгенерированные внутри искусственных полей тишины.
+
+Механика временной фильтрации сегментов при сдвиге сетки Whisper:
+
+  Буфер PCM:  |--- тишина (lead) ---|====== живая речь ======|--- хвост ---|
+  Ось времени: 0              speechStartSec           speechEndSec       T
+                    [галлюцинация]      [реальные сегменты]     [эхо титров]
+                       seg.End <= S+e      остаются в потоке     seg.Start >= E-e
+                         (отбросить)                               (отбросить)
+
+Такой контур сохраняет фазовый сдвиг мел-спектрограммы и позиционных
+эмбеддингов внутри 30-секундного окна энкодера, но не позволяет декодеру
+вставить субтитровые штампы в заведомо немые краевые интервалы.
+*/
+func (s *Session) RunWindow(pcm []float32, speechStartSec, speechEndSec float64) (text string, confidence float64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -73,26 +77,46 @@ func (s *Session) Run(pcm []float32) (text string, confidence float64, err error
 		return "", 0, fmt.Errorf("process: %w", err)
 	}
 
+	const (
+		leadSlackSec  = 0.08
+		trailSlackSec = 0.05
+	)
+
 	var segs []string
-	var sumP float64
-	var nTok int
+	var sumTextP, sumAllP float64
+	var nTextTok, nAllTok int
 	for {
 		seg, segErr := s.ctx.NextSegment()
 		if segErr != nil {
 			break
 		}
+		if speechStartSec > 0.10 && seg.End > 0 && seg.End.Seconds() <= speechStartSec+leadSlackSec {
+			continue
+		}
+		if speechEndSec > 0 && seg.Start.Seconds() >= speechEndSec-trailSlackSec {
+			continue
+		}
+		if shouldDropNoSpeechSegment(s.ctx, seg) {
+			continue
+		}
 		if txt := strings.TrimSpace(seg.Text); txt != "" {
 			segs = append(segs, txt)
 		}
 		for _, tok := range seg.Tokens {
-			sumP += float64(tok.P)
-			nTok++
+			sumAllP += float64(tok.P)
+			nAllTok++
+			if s.ctx.IsText(tok) {
+				sumTextP += float64(tok.P)
+				nTextTok++
+			}
 		}
 	}
 
 	conf := 0.0
-	if nTok > 0 {
-		conf = sumP / float64(nTok)
+	if nTextTok > 0 {
+		conf = sumTextP / float64(nTextTok)
+	} else if nAllTok > 0 {
+		conf = sumAllP / float64(nAllTok)
 	}
 	return formatSegments(segs), conf, nil
 }

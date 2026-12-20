@@ -22,6 +22,7 @@ import (
 	"github.com/tertiumorganum1/murrly/internal/config"
 	"github.com/tertiumorganum1/murrly/internal/crossjudge"
 	"github.com/tertiumorganum1/murrly/internal/dockmenu"
+	"github.com/tertiumorganum1/murrly/internal/gigaam"
 	"github.com/tertiumorganum1/murrly/internal/gpucheck"
 	"github.com/tertiumorganum1/murrly/internal/hotkey"
 	"github.com/tertiumorganum1/murrly/internal/inserter"
@@ -116,34 +117,35 @@ func main() {
 		log.Printf("mic probe: %v", err)
 	}
 
-	// Parakeet sits in the same model list as the Whisper files but is not one
-	// of them: it has no ggml file and no CUDA build here. When the config
-	// names it, the Whisper side is pointed at a real file anyway — the model
-	// picker keeps its Whisper entries and a switch back has to land somewhere —
-	// and the backend is pinned to the processor before any of it is decided.
+	userWantsGPU := cfg.Whisper.Device != config.DeviceCPU
 	startParakeet := cfg.Whisper.Model == modelinfo.Parakeet && parakeet.Present()
-	if startParakeet {
-		cfg.Whisper.Device = config.DeviceCPU
+	startGigaAM := modelinfo.IsGigaAM(cfg.Whisper.Model) && gigaam.Present(cfg.Whisper.Model)
+	preferCheckPath := cfg.Whisper.ModelPath
+	if startGigaAM {
+		if gp, gerr := gigaam.FilePath(cfg.Whisper.Model); gerr == nil {
+			preferCheckPath = gp
+		}
+	}
+	whisperBootCfg := cfg.Whisper
+	if startParakeet || startGigaAM {
+		whisperBootCfg.Device = config.DeviceCPU
 		if p := whisperFallbackPath(); p != "" {
-			cfg.Whisper.ModelPath = p
+			whisperBootCfg.ModelPath = p
 		}
 	}
 
-	// Choose the card BEFORE anything touches CUDA — the driver reads
-	// CUDA_VISIBLE_DEVICES once, at initialisation. CUDA orders devices
-	// fastest-first by default, so leaving the choice to it puts Whisper on
-	// the quickest card rather than the one we want; PreferDevice pins the
-	// configured card by UUID, and steps aside when it isn't installed.
-	gpucheck.PreferDevice(cfg.Whisper.PreferredGPU, cfg.Whisper.ModelPath)
+	// Choose the card BEFORE anything touches CUDA - the driver reads
+	// CUDA_VISIBLE_DEVICES once, at initialisation.
+	gpucheck.PreferDevice(cfg.Whisper.PreferredGPU, preferCheckPath)
 
-	// Where the weights go is decided before anything is loaded — see
+	// Where the weights go is decided before anything is loaded - see
 	// chooseBackend. A hopeless GPU load is not attempted at all; we start on
 	// the CPU instead, slowly but alive.
-	useGPU, modelPath := chooseBackend(cfg.Whisper)
+	useGPU, modelPath := chooseBackend(whisperBootCfg)
 	// The model the GPU side runs, which is not always the one loaded now: a
 	// CPU start is steered to the quantized file. Follows the model picker, so
 	// switching back to the card returns to what the user chose.
-	gpuModelPath := cfg.Whisper.ModelPath
+	gpuModelPath := whisperBootCfg.ModelPath
 	trCfg := transcriber.Config{
 		ModelPath:     modelPath,
 		Language:      cfg.Whisper.Language,
@@ -153,29 +155,24 @@ func main() {
 		UseGPU:        useGPU,
 	}
 
-	// Multi-inference is a GPU luxury: it runs the same audio several times
-	// over, so on the CPU it multiplies an already long wait. One pass there.
-	inferenceCount := cfg.Whisper.MultiInferenceCount
+	// Always build multiRunner on Linux when MultiInferenceCount > 1 so switching
+	// from GigaAM/Parakeet back to GPU Whisper has multi-inference ready.
+	configuredCount := cfg.Whisper.MultiInferenceCount
+	inferenceCount := configuredCount
 	if !useGPU && inferenceCount > 1 {
-		log.Printf("cpu: множественное распознавание выключено (было %d прохода)", inferenceCount)
+		log.Printf("cpu: множественное распознавание для фонового whisper поставлено на 1 проход (было %d)", inferenceCount)
 		inferenceCount = 1
 	}
 
-	// Exactly one inference engine is built, by count:
-	//   count == 1 → single in-process Transcriber (with model hot-swap).
-	//   count  > 1 → multiinfer.Runner (one model, sequential variants).
-	// Building only one avoids loading the model twice. The active
-	// engine's model swap / config reload is wired below through the
-	// shared menu callbacks.
 	var loader *transcriberLoader
 	var multiRunner *multiinfer.Runner
 	scoreMode := multiinfer.ParseScoreMode(cfg.Whisper.ScoringMode)
-	if n := inferenceCount; n > 1 {
-		multiRunner, err = multiinfer.New(trCfg, n, scoreMode)
+	if configuredCount > 1 {
+		multiRunner, err = multiinfer.New(trCfg, inferenceCount, scoreMode)
 		if err != nil {
 			log.Fatalf("multi-inference: %v", err)
 		}
-		log.Printf("multi-inference: %d sequential variants per recording (model %s, scoring %s)", n, cfg.Whisper.Model, scoreMode)
+		log.Printf("multi-inference: %d sequential variants per recording (model %s, scoring %s)", inferenceCount, cfg.Whisper.Model, scoreMode)
 	} else {
 		tr, terr := transcriber.New(trCfg)
 		if terr != nil {
@@ -197,12 +194,27 @@ func main() {
 	if startParakeet {
 		p, perr := parakeet.New(0)
 		if perr != nil {
-			// Not fatal: Whisper is already loaded and working, so a broken
-			// Parakeet download costs the user a model choice, not a Murrly.
-			log.Printf("parakeet: %v — остаёмся на whisper", perr)
+			log.Printf("parakeet: %v - остаёмся на whisper", perr)
 			startParakeet = false
 		} else {
 			eng.UseParakeet(p)
+		}
+	} else if startGigaAM {
+		gigaGPU := userWantsGPU
+		if gigaGPU {
+			if gp, gerr := gigaam.FilePath(cfg.Whisper.Model); gerr == nil {
+				if verr := gpucheck.EnsureFree(gp); verr != nil {
+					log.Printf("gigaam gpucheck: %v - старт на процессоре", verr)
+					gigaGPU = false
+				}
+			}
+		}
+		g, gerr := gigaam.New(cfg.Whisper.Model, gigaGPU)
+		if gerr != nil {
+			log.Printf("gigaam: %v - остаёмся на whisper", gerr)
+			startGigaAM = false
+		} else {
+			eng.UseGigaAM(g)
 		}
 	}
 
@@ -235,9 +247,9 @@ func main() {
 	var releaseOnce sync.Once
 	releaseModel = func() {
 		releaseOnce.Do(func() {
-			// Parakeet holds only host memory, but it holds it under an
-			// inference lock of its own: close it first and the same way, so
-			// exit cannot land inside a decode.
+			if g := eng.UseGigaAM(nil); g != nil {
+				_ = g.Close()
+			}
 			if p := eng.UseParakeet(nil); p != nil {
 				_ = p.Close()
 			}
@@ -262,11 +274,9 @@ func main() {
 	// at the end of main.
 	defer releaseModel()
 
-	// Assigned further down, next to the GPU/CPU switch whose machinery they
-	// reuse: taking Parakeet also hands the card back, and giving it up returns
-	// the card checkbox to the user.
 	var handOverToParakeet func() error
-	var handBackFromParakeet func()
+	var handOverToGigaAM func(name string) error
+	var handBackToWhisper func(name string) error
 
 	// switchModel / reloadConfig route the model-picker and reload-config
 	// menu actions to whichever engine is active.
@@ -274,28 +284,24 @@ func main() {
 		if name == modelinfo.Parakeet {
 			return handOverToParakeet()
 		}
-		handBackFromParakeet()
-		if multiRunner != nil {
-			dir, derr := paths.ModelsDir()
-			if derr != nil {
-				return derr
-			}
-			return multiRunner.Reload(filepath.Join(dir, "ggml-"+name+".bin"))
+		if modelinfo.IsGigaAM(name) {
+			return handOverToGigaAM(name)
 		}
-		if err := loader.Reload(name); err != nil {
-			return err
-		}
-		if dir, derr := paths.ModelsDir(); derr == nil {
-			gpuModelPath = filepath.Join(dir, "ggml-"+name+".bin")
-		}
-		return nil
+		return handBackToWhisper(name)
 	}
 	reloadConfig := func() error {
+		newCfg, lerr := config.Load(cfgPath)
+		if lerr != nil {
+			return lerr
+		}
+		if newCfg.Whisper.Model == modelinfo.Parakeet {
+			return handOverToParakeet()
+		}
+		if modelinfo.IsGigaAM(newCfg.Whisper.Model) {
+			userWantsGPU = newCfg.Whisper.Device != config.DeviceCPU
+			return handOverToGigaAM(newCfg.Whisper.Model)
+		}
 		if multiRunner != nil {
-			newCfg, lerr := config.Load(cfgPath)
-			if lerr != nil {
-				return lerr
-			}
 			// device= is re-read with the rest of the file, and the VRAM
 			// check runs again: a hand edit is the one place the user can
 			// move inference to the processor without the tray.
@@ -379,6 +385,8 @@ func main() {
 			if err := persistModelChoice(cfgPath, cfg, name); err != nil {
 				log.Printf("model pick: persist config: %v", err)
 			}
+			cfg.Whisper.Model = name
+			cfg.Whisper.ModelPath = ""
 			dockmenu.SetActiveModel(index)
 			t.SetActiveModel(index)
 		},
@@ -618,52 +626,145 @@ func main() {
 	// and not fatal: the recogniser has already changed, and a Murrly that
 	// dictates through Parakeet while Whisper still sits in VRAM is worse
 	// housekeeping, not a broken app.
-	handOverToParakeet = func() error {
-		p, err := parakeet.New(0)
-		if err != nil {
-			return err
-		}
-		if old := eng.UseParakeet(p); old != nil {
-			_ = old.Close()
-		}
+	evictWhisperFromVRAM := func() {
 		if tc := liveBackend(); tc.UseGPU {
 			next := tc
 			next.UseGPU = false
 			next.ModelPath = cpuModelPath(gpuModelPath)
 			if err := applyBackend(next); err != nil {
-				log.Printf("parakeet: видеокарту освободить не удалось: %v", err)
-			} else {
-				if multiRunner != nil {
-					multiRunner.SetCount(1)
-				}
-				cfg.Whisper.Device = config.DeviceCPU
-				if err := persistWhisperDevice(cfgPath, cfg, false); err != nil {
-					log.Printf("device persist: %v", err)
-				}
+				log.Printf("whisper: видеокарту освободить не удалось: %v", err)
+			} else if multiRunner != nil {
+				multiRunner.SetCount(1)
 			}
 		}
+	}
+
+	handOverToParakeet = func() error {
+		p, err := parakeet.New(0)
+		if err != nil {
+			return err
+		}
+		if oldG := eng.UseGigaAM(nil); oldG != nil {
+			_ = oldG.Close()
+		}
+		if old := eng.UseParakeet(p); old != nil {
+			_ = old.Close()
+		}
+		evictWhisperFromVRAM()
 		t.SetGPUInference(false, false)
 		log.Printf("распознавание: parakeet (процессор)")
 		return nil
 	}
 
-	// handBackFromParakeet is the other half: a Whisper model was picked, so the
-	// transducer is released and the card is the user's to ask for again. A no-op
-	// when Parakeet was not the live engine, which is every ordinary model pick.
-	handBackFromParakeet = func() {
-		old := eng.UseParakeet(nil)
-		if old == nil {
-			return
+	handOverToGigaAM = func(name string) error {
+		if oldG := eng.UseGigaAM(nil); oldG != nil {
+			_ = oldG.Close()
 		}
-		_ = old.Close()
-		t.SetGPUInference(liveBackend().UseGPU, true)
-		log.Printf("распознавание: whisper (%s)", backendLabel(liveBackend().UseGPU))
+		if oldP := eng.UseParakeet(nil); oldP != nil {
+			_ = oldP.Close()
+		}
+		evictWhisperFromVRAM()
+
+		wantGPU := userWantsGPU
+		if wantGPU {
+			if gp, gerr := gigaam.FilePath(name); gerr == nil {
+				if verr := gpucheck.EnsureFree(gp); verr != nil {
+					log.Printf("gigaam gpucheck: %v - загрузка на процессор", verr)
+					wantGPU = false
+				}
+			}
+		}
+		g, err := gigaam.New(name, wantGPU)
+		if err != nil {
+			return err
+		}
+		eng.UseGigaAM(g)
+		t.SetGPUInference(g.UseGPU(), true)
+		log.Printf("распознавание: %s (%s)", name, backendLabel(g.UseGPU()))
+		return nil
 	}
 
-	actions.IsGPUInference = func() bool { return liveBackend().UseGPU }
+	handBackToWhisper = func(name string) error {
+		if oldG := eng.UseGigaAM(nil); oldG != nil {
+			_ = oldG.Close()
+		}
+		if oldP := eng.UseParakeet(nil); oldP != nil {
+			_ = oldP.Close()
+		}
+		dir, derr := paths.ModelsDir()
+		if derr != nil {
+			return derr
+		}
+		targetPath := filepath.Join(dir, "ggml-"+name+".bin")
+		gpuModelPath = targetPath
+
+		wantGPU := userWantsGPU
+		loadPath := targetPath
+		if wantGPU {
+			if verr := gpucheck.EnsureFree(targetPath); verr != nil {
+				log.Printf("whisper gpucheck: %v - остаёмся на процессоре", verr)
+				wantGPU = false
+			}
+		}
+		if !wantGPU {
+			loadPath = cpuModelPath(targetPath)
+		}
+
+		next := liveBackend()
+		next.ModelPath = loadPath
+		next.UseGPU = wantGPU
+		if err := applyBackend(next); err != nil {
+			return err
+		}
+		if multiRunner != nil {
+			n := 1
+			if wantGPU {
+				n = configuredCount
+			}
+			multiRunner.SetCount(n)
+		}
+		t.SetGPUInference(wantGPU, true)
+		log.Printf("распознавание: whisper %s (%s)", name, backendLabel(wantGPU))
+		return nil
+	}
+
+	actions.IsGPUInference = func() bool {
+		if g := eng.ActiveGigaAM(); g != nil {
+			return g.UseGPU()
+		}
+		return liveBackend().UseGPU
+	}
 	actions.OnToggleGPUInference = func() bool {
+		if g := eng.ActiveGigaAM(); g != nil {
+			want := !g.UseGPU()
+			name := g.Name()
+			if want {
+				if gp, gerr := gigaam.FilePath(name); gerr == nil {
+					if verr := gpucheck.EnsureFree(gp); verr != nil {
+						log.Printf("gpucheck: %v - остаёмся на процессоре", verr)
+						desktopNotify("Murrly", "Не хватает видеопамяти - распознавание осталось на процессоре.")
+						return false
+					}
+				}
+			}
+			_ = eng.UseGigaAM(nil)
+			_ = g.Close()
+			nextG, err := gigaam.New(name, want)
+			if err != nil {
+				log.Printf("gigaam backend switch: %v", err)
+				desktopNotify("Murrly", "Не удалось переключить GigaAM - подробности в логе.")
+				return false
+			}
+			eng.UseGigaAM(nextG)
+			userWantsGPU = nextG.UseGPU()
+			if err := persistWhisperDevice(cfgPath, cfg, userWantsGPU); err != nil {
+				log.Printf("device persist: %v", err)
+			}
+			return nextG.UseGPU()
+		}
 		tc := liveBackend()
 		want := !tc.UseGPU
+		userWantsGPU = want
 		next := tc
 		next.UseGPU = want
 		if want {
@@ -1088,13 +1189,16 @@ func presentModels() (names []string, labels []string) {
 		return nil, nil
 	}
 	for _, name := range modelinfo.Available {
-		// Parakeet is a directory of ONNX graphs, not a ggml file — it answers
-		// the same question ("is this one downloaded?") through its own package.
 		present := false
-		if name == modelinfo.Parakeet {
+		switch {
+		case name == modelinfo.Parakeet:
 			present = parakeet.Present()
-		} else if _, err := os.Stat(filepath.Join(dir, "ggml-"+name+".bin")); err == nil {
-			present = true
+		case modelinfo.IsGigaAM(name):
+			present = gigaam.Present(name)
+		default:
+			if _, err := os.Stat(filepath.Join(dir, "ggml-"+name+".bin")); err == nil {
+				present = true
+			}
 		}
 		if present {
 			names = append(names, name)
@@ -1147,7 +1251,17 @@ func desktopNotify(title, body string) {
 	default:
 		cmd = exec.Command("notify-send", "-a", "Murrly", title, body)
 	}
-	_ = cmd.Start()
+	startAndReap(cmd)
+}
+
+// startAndReap runs a fire-and-forget helper without leaving it behind as a
+// zombie: Start alone never collects the exit status, so every notification
+// used to stay in the process table as <defunct> until Murrly exited.
+func startAndReap(cmd *exec.Cmd) {
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	go func() { _ = cmd.Wait() }()
 }
 
 // openPath opens a file (config or log) in the user's default handler.
@@ -1166,7 +1280,7 @@ func openPath(path string) {
 	default:
 		cmd = exec.Command("xdg-open", path)
 	}
-	_ = cmd.Start()
+	startAndReap(cmd)
 }
 
 func setupLogging() func() {

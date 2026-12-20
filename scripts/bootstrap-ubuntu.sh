@@ -50,7 +50,7 @@ if ! command -v go >/dev/null 2>&1; then
 	sudo apt-get install -y golang-go
 fi
 
-if ! command -v nvcc >/dev/null 2>&1; then
+if [[ ! -x "$(make -s print-cuda-nvcc)" ]]; then
 	if [[ "$INSTALL_CUDA_TOOLKIT" == "1" ]]; then
 		sudo apt-get install -y nvidia-cuda-toolkit
 	else
@@ -65,15 +65,8 @@ MSG
 	fi
 fi
 
-if [[ -z "${CUDA_HOST_COMPILER:-}" ]]; then
-	if [[ -x /usr/bin/g++-8 ]]; then
-		CUDA_HOST_COMPILER=/usr/bin/g++-8
-	else
-		CUDA_HOST_COMPILER="$(command -v g++ || true)"
-	fi
-fi
-
-if [[ -z "$CUDA_HOST_COMPILER" ]]; then
+CUDA_HOST_COMPILER="$(make -s print-cuda-host)"
+if ! command -v "$CUDA_HOST_COMPILER" >/dev/null; then
 	echo "No C++ compiler found. Install g++ or set CUDA_HOST_COMPILER=/path/to/g++." >&2
 	exit 1
 fi

@@ -266,6 +266,27 @@ AUTOSTART=1 scripts/bootstrap-ubuntu.sh
 MODEL=large-v3-turbo scripts/bootstrap-ubuntu.sh
 ```
 
+### Нативные ядра CUDA на Linux
+
+Для RTX 4090 и RTX 5060 Ti можно собрать Whisper сразу под обе карты.
+Тогда при загрузке модели драйверу не придётся компилировать PTX.
+В локальном файле `mk/linux.local.mk` укажите путь к установленному CUDA Toolkit
+12.8 или новее и совместимый компилятор C++. Пример для CUDA 12.8
+
+```make
+CUDA_HOME := /usr/local/cuda-12.8
+CUDA_HOST_COMPILER := /usr/bin/g++-12
+CUDA_ARCHS := 89-real;120-real
+WHISPER_JOBS := 14
+```
+
+Запустите `make build`. При смене компилятора, пути к CUDA или набора
+архитектур Make выбирает отдельный каталог сборки Whisper.
+Для установки используйте `make install`. Библиотеки CUDA из выбранного
+каталога нужны и при запуске. Настройка `preferred_gpu = "5060 Ti"`
+в секции `[whisper]` файла `~/.config/murrly/config.toml` выбирает карту
+для распознавания после перезапуска приложения.
+
 ## Быстрый старт на macOS (Apple Silicon)
 
 ```bash

@@ -5,6 +5,10 @@ package paster
 import (
 	"os"
 	"testing"
+	"time"
+
+	"github.com/jezek/xgb"
+	"github.com/jezek/xgb/xproto"
 )
 
 // The chord that goes to a terminal has to be Ctrl+Shift+V: in a terminal
@@ -82,4 +86,54 @@ func TestActiveWindowClassReadsTheLiveServer(t *testing.T) {
 	}
 	t.Logf("active window WM_CLASS = (%q, %q), terminal=%v",
 		instance, class, isTerminalClass(instance, class))
+}
+
+// The link never asks for events, but the server sends some anyway
+// (MappingNotify goes to every client). Undrained, they filled xgb's queue of
+// 5000 after hours of uptime, its reader stopped, and QueryKeymap().Reply() in
+// waitKeyboardClear never returned — the dictation hung on "transcribing".
+// Here another client floods a window the link owns with more events than that
+// queue holds, and the link must still answer a round trip in time.
+func TestLinkStillAnswersAfterAFloodOfEvents(t *testing.T) {
+	if os.Getenv("DISPLAY") == "" {
+		t.Skip("no X display")
+	}
+	link, ok := x11()
+	if !ok {
+		t.Skip("cannot connect to X")
+	}
+	win, err := xproto.NewWindowId(link.conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := xproto.CreateWindowChecked(link.conn, 0, win, link.root, 0, 0, 1, 1, 0,
+		xproto.WindowClassInputOnly, 0, 0, nil).Check(); err != nil {
+		t.Fatal(err)
+	}
+	// Asynchronously: on a jammed link (the bug this pins) every request
+	// blocks, and the test must report the failure rather than hang on it.
+	defer func() { go xproto.DestroyWindow(link.conn, win) }()
+
+	sender, err := xgb.NewConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	ev := xproto.ClientMessageEvent{Format: 32, Window: win, Type: xproto.AtomString,
+		Data: xproto.ClientMessageDataUnionData32New([]uint32{0, 0, 0, 0, 0})}
+	for i := 0; i < 6000; i++ {
+		xproto.SendEvent(sender, false, win, 0, string(ev.Bytes()))
+	}
+	// One round trip on the sender: every SendEvent before it has reached the server.
+	if _, err := xproto.GetInputFocus(sender).Reply(); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	reply, err := replyWithin(link, func() (*xproto.QueryKeymapReply, error) {
+		return xproto.QueryKeymap(link.conn).Reply()
+	})
+	if err != nil || reply == nil {
+		t.Fatalf("QueryKeymap after the flood: reply=%v err=%v", reply, err)
+	}
 }

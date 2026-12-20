@@ -3,7 +3,10 @@
 package paster
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
+	"log"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -62,18 +65,29 @@ func (p *Paster) PasteReady(beforeKey func(), ready func()) error {
 	if shift {
 		mods = "ctrl+shift"
 	}
-	if err := exec.Command("xdotool", "keydown", "--clearmodifiers", mods).Run(); err != nil {
+	if err := runTool("xdotool", "keydown", "--clearmodifiers", mods); err != nil {
 		return err
 	}
 	if ready != nil {
 		ready()
 	}
-	_ = exec.Command("xdotool", "key", "--delay", "30", "v").Run()
-	err := exec.Command("xdotool", "keyup", mods).Run()
+	_ = runTool("xdotool", "key", "--delay", "30", "v")
+	err := runTool("xdotool", "keyup", mods)
 	if capsBefore != capsLockOn() {
-		_ = exec.Command("xdotool", "key", "Caps_Lock").Run()
+		_ = runTool("xdotool", "key", "Caps_Lock")
 	}
 	return err
+}
+
+// toolTimeout bounds each xdotool / xset call. They take milliseconds; one
+// that hangs (a stuck X server grab, say) is killed so the insert fails with
+// an error and the app returns to idle instead of waiting forever.
+const toolTimeout = 5 * time.Second
+
+func runTool(name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Run()
 }
 
 // keyboardClear* — how waitKeyboardClear polls. The cap is there because the
@@ -98,13 +112,15 @@ const (
 // for it: XQueryKeymap is one round trip, and on a released keyboard the first
 // probe already answers and nothing is waited for at all.
 func waitKeyboardClear() {
-	conn, ok := x11()
+	link, ok := x11()
 	if !ok {
 		return
 	}
 	deadline := time.Now().Add(keyboardClearCap)
 	for {
-		reply, err := xproto.QueryKeymap(conn).Reply()
+		reply, err := replyWithin(link, func() (*xproto.QueryKeymapReply, error) {
+			return xproto.QueryKeymap(link.conn).Reply()
+		})
 		if err != nil || reply == nil {
 			return
 		}
@@ -186,48 +202,133 @@ func isTerminalClass(instance, class string) bool {
 	return terminalClasses[strings.ToLower(instance)] || terminalClasses[strings.ToLower(class)]
 }
 
-// x11 is the connection focusIsTerminal reads through, opened once and kept for
-// the life of the process. Failing to connect is not fatal anywhere: every
-// caller treats "unknown" as "not a terminal".
+// x11Link is the connection waitKeyboardClear and focusIsTerminal read
+// through, with the two values every read needs. It is opened lazily, kept
+// while it works and replaced when it does not. Failing to connect is not fatal
+// anywhere: every caller treats "unknown" as "no key down" / "not a terminal".
+type x11Link struct {
+	conn *xgb.Conn
+	root xproto.Window
+	prop xproto.Atom // _NET_ACTIVE_WINDOW
+}
+
 var (
-	x11Once sync.Once
-	x11Conn *xgb.Conn
-	x11Root xproto.Window
-	x11Prop xproto.Atom
+	x11Mu  sync.Mutex
+	x11Cur *x11Link
 )
 
-func x11() (*xgb.Conn, bool) {
-	x11Once.Do(func() {
-		conn, err := xgb.NewConn()
-		if err != nil {
-			return
-		}
-		setup := xproto.Setup(conn)
-		if setup == nil || len(setup.Roots) == 0 {
-			conn.Close()
-			return
-		}
-		name := "_NET_ACTIVE_WINDOW"
-		atom, err := xproto.InternAtom(conn, true, uint16(len(name)), name).Reply()
-		if err != nil || atom == nil {
-			conn.Close()
-			return
-		}
-		x11Conn, x11Root, x11Prop = conn, setup.DefaultScreen(conn).Root, atom.Atom
+// x11ReplyTimeout bounds every round trip on the link. A healthy server
+// answers in well under a millisecond; anything near this long means the link
+// is wedged, and the paste must go ahead without the answer rather than hold
+// the dictation (and the tray icon) hostage.
+const x11ReplyTimeout = 300 * time.Millisecond
+
+var errX11Timeout = errors.New("paster: X11 reply timed out")
+
+func x11() (*x11Link, bool) {
+	x11Mu.Lock()
+	defer x11Mu.Unlock()
+	if x11Cur != nil {
+		return x11Cur, true
+	}
+	conn, err := xgb.NewConn()
+	if err != nil {
+		return nil, false
+	}
+	setup := xproto.Setup(conn)
+	if setup == nil || len(setup.Roots) == 0 {
+		conn.Close()
+		return nil, false
+	}
+	link := &x11Link{conn: conn, root: setup.DefaultScreen(conn).Root}
+	// The drain must run before the first request: see drainX11Events.
+	go drainX11Events(link)
+	name := "_NET_ACTIVE_WINDOW"
+	atom, err := replyWithin(link, func() (*xproto.InternAtomReply, error) {
+		return xproto.InternAtom(conn, true, uint16(len(name)), name).Reply()
 	})
-	return x11Conn, x11Conn != nil
+	if err != nil || atom == nil {
+		conn.Close()
+		return nil, false
+	}
+	link.prop = atom.Atom
+	x11Cur = link
+	return link, true
+}
+
+// drainX11Events consumes everything the server sends on the link that is not
+// a reply.
+//
+// The link never selects any input, yet events still arrive: MappingNotify
+// goes to every client whenever the keyboard mapping changes — xdotool typing
+// a character missing from the keymap, a layout switch — and errors of
+// unchecked requests travel the same way. xgb queues all of it in a channel of
+// 5000 and its reader goroutine blocks once that is full; replies queue behind
+// it, so every later Reply() waits forever. That is exactly how a dictation
+// hung after ten hours of uptime: the transcript was ready, waitKeyboardClear sat
+// in QueryKeymap().Reply() and the tray stayed on "transcribing" for good.
+//
+// WaitForEvent returning (nil, nil) means the connection has closed; the link
+// is dropped so the next caller opens a fresh one.
+func drainX11Events(link *x11Link) {
+	for {
+		ev, err := link.conn.WaitForEvent()
+		if ev == nil && err == nil {
+			dropX11(link)
+			return
+		}
+	}
+}
+
+// dropX11 forgets link (if it is still the current one) and closes it. Safe
+// to call more than once for the same link.
+func dropX11(link *x11Link) {
+	x11Mu.Lock()
+	if x11Cur == link {
+		x11Cur = nil
+	}
+	x11Mu.Unlock()
+	link.conn.Close()
+}
+
+// replyWithin waits for get at most x11ReplyTimeout. On timeout the link is
+// dropped — a server that does not answer one round trip will not answer the
+// next — and the abandoned get finishes on its own once the close lands.
+func replyWithin[T any](link *x11Link, get func() (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := get()
+		ch <- result{v, err}
+	}()
+	timer := time.NewTimer(x11ReplyTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-timer.C:
+		log.Printf("paster: X11 round trip took over %v, reconnecting", x11ReplyTimeout)
+		dropX11(link)
+		var zero T
+		return zero, errX11Timeout
+	}
 }
 
 // activeWindowClass returns the WM_CLASS of the active window as its
 // (instance, class) pair — konsole, for one, reports the interesting half in
 // the instance ("x-terminal-emulator") and its own name in the class.
 func activeWindowClass() (instance, class string, ok bool) {
-	conn, ok := x11()
+	link, ok := x11()
 	if !ok {
 		return "", "", false
 	}
-	active, err := xproto.GetProperty(conn, false, x11Root, x11Prop,
-		xproto.AtomWindow, 0, 1).Reply()
+	active, err := replyWithin(link, func() (*xproto.GetPropertyReply, error) {
+		return xproto.GetProperty(link.conn, false, link.root, link.prop,
+			xproto.AtomWindow, 0, 1).Reply()
+	})
 	if err != nil || active == nil || len(active.Value) < 4 {
 		return "", "", false
 	}
@@ -237,8 +338,10 @@ func activeWindowClass() (instance, class string, ok bool) {
 	}
 	// WM_CLASS is two NUL-terminated strings, instance first. 256 longs is
 	// far more than any real class pair and costs one round trip either way.
-	prop, err := xproto.GetProperty(conn, false, win, xproto.AtomWmClass,
-		xproto.AtomString, 0, 256).Reply()
+	prop, err := replyWithin(link, func() (*xproto.GetPropertyReply, error) {
+		return xproto.GetProperty(link.conn, false, win, xproto.AtomWmClass,
+			xproto.AtomString, 0, 256).Reply()
+	})
 	if err != nil || prop == nil || len(prop.Value) == 0 {
 		return "", "", false
 	}
@@ -274,13 +377,15 @@ func parseWMClass(raw []byte) (instance, class string) {
 // Releasing a key the user is still holding is harmless: X sends another
 // KeyRelease when they let go, and nothing tracks the physical state.
 func (p *Paster) ReleaseModifiers() {
-	_ = exec.Command("xdotool", "keyup",
+	_ = runTool("xdotool", "keyup",
 		"Control_L", "Control_R", "Shift_L", "Shift_R",
-		"Alt_L", "Alt_R", "Super_L", "Super_R").Run()
+		"Alt_L", "Alt_R", "Super_L", "Super_R")
 }
 
 func capsLockOn() bool {
-	out, err := exec.Command("xset", "q").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "xset", "q").Output()
 	if err != nil {
 		return false
 	}

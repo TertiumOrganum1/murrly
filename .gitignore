@@ -11,3 +11,5 @@
 config.toml
 .idea/
 .vscode/
+
+/mk/linux.local.mk

@@ -1,24 +1,23 @@
 package multiinfer
 
 import (
+	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/tertiumorganum1/murrly/internal/crossjudge"
 )
 
 // ScoreMode selects WHICH metric ranks the variants and picks the one to
-// insert. There is no hidden third metric: the only two signals are the ones
-// the picker shows — the model's own confidence (1st number) and our
-// 7-criteria cross score (2nd number). The menu choice is the principle from
-// selection all the way to the ★/✓ marks.
+// insert.
 type ScoreMode int
 
 const (
-	// ScoreCombined — model confidence + our cross score.
+	// ScoreCombined - model confidence + our cross score + batch consensus.
 	ScoreCombined ScoreMode = iota
-	// ScoreConfidence — the model's mean per-token probability only.
+	// ScoreConfidence - the model's mean per-token probability only.
 	ScoreConfidence
-	// ScoreHeuristic — our 7-criteria cross score only ("только наша метрика").
+	// ScoreHeuristic - our cross score + batch consensus.
 	ScoreHeuristic
 )
 
@@ -35,8 +34,7 @@ func ParseScoreMode(s string) ScoreMode {
 	}
 }
 
-// String is the canonical config token for a mode (round-trips through
-// ParseScoreMode).
+// String is the canonical config token for a mode.
 func (m ScoreMode) String() string {
 	switch m {
 	case ScoreConfidence:
@@ -48,14 +46,9 @@ func (m ScoreMode) String() string {
 	}
 }
 
-// crossNormDivisor maps our raw cross score into ~[0,1] for the combined
-// blend (clean Russian lands ~0.3–0.5; latin terms / punctuation push higher).
 const crossNormDivisor = 3.0
 
-// score ranks a candidate under the chosen mode, using exactly the two
-// metrics surfaced in the picker — confidence (1st number) and our cross
-// score (2nd number). ScoreHeuristic returns the raw cross score (only the
-// ordering matters); the others stay in [0,1].
+// score ranks a single candidate in isolation.
 func score(text string, confidence float64, mode ScoreMode) float64 {
 	switch mode {
 	case ScoreConfidence:
@@ -63,8 +56,113 @@ func score(text string, confidence float64, mode ScoreMode) float64 {
 	case ScoreHeuristic:
 		return crossjudge.Score(text, "")
 	default:
-		return 0.5*clamp01(confidence) + 0.5*clamp01(crossjudge.Score(text, "")/crossNormDivisor)
+		return 0.65*clamp01(confidence) + 0.35*clamp01(crossjudge.Score(text, "")/crossNormDivisor)
 	}
+}
+
+/*
+applyBatchConsensus вычисляет подтвержденное ядро речи (слова, встретившиеся
+минимум в двух проходах пакета, либо входящие в технический словарь) и
+штрафует варианты за фантомные вставки поверх этого ядра.
+
+Схема выделения подтвержденного ядра (medCorroborated) при независимых сбоях:
+
+  Проход 1: [Я взял модель] + «А что-то у нас есть?»   -> ядро=3, хвост df=1 (+4 слова)
+  Проход 2: [Я взял модель] + Следующий вопрос. Нет.   -> ядро=3, хвост df=1 (+3 слова)
+  Проход 3: [Я взял модель]                            -> ядро=3, хвост df=1 ( 0 слов)
+
+Даже если сразу два прохода из трех добавили разные галлюцинации, их мусорные
+вставки не пересекаются друг с другом (df=1), поэтому размер подтвержденного
+ядра остается равным 3, и чистый проход 3 уверенно занимает первое место.
+Одиночная замена одного слова (орфографическая вариация "4-битная" /
+"четырехбитная") допускает +1 неподтвержденный токен без штрафа.
+*/
+func applyBatchConsensus(cands []Candidate, mode ScoreMode) {
+	if len(cands) < 2 || mode == ScoreConfidence {
+		return
+	}
+
+	tokLists := make([][]string, len(cands))
+	lengths := make([]int, len(cands))
+	df := make(map[string]int)
+
+	for i, c := range cands {
+		toks := normalizedWords(c.Text)
+		tokLists[i] = toks
+		lengths[i] = len(toks)
+		seen := make(map[string]bool, len(toks))
+		for _, w := range toks {
+			if !seen[w] {
+				seen[w] = true
+				df[w]++
+			}
+		}
+	}
+
+	corroborated := make([]int, len(cands))
+	for i, toks := range tokLists {
+		for _, w := range toks {
+			if df[w] >= 2 || crossjudge.IsKnownTerm(w) {
+				corroborated[i]++
+			}
+		}
+	}
+	sortedCore := append([]int(nil), corroborated...)
+	sort.Ints(sortedCore)
+	medCore := sortedCore[len(sortedCore)/2]
+
+	perWordPenalty := 0.14
+	truncPenalty := 0.45
+	if mode == ScoreHeuristic {
+		perWordPenalty = 0.85
+		truncPenalty = 2.50
+	}
+
+	for i := range cands {
+		if medCore >= 5 && float64(lengths[i]) < 0.60*float64(medCore) {
+			cands[i].Score -= truncPenalty
+			continue
+		}
+		uncorroborated := 0
+		for _, w := range tokLists[i] {
+			if len([]rune(w)) < 2 || crossjudge.IsKnownTerm(w) {
+				continue
+			}
+			if df[w] == 1 {
+				uncorroborated++
+			}
+		}
+		// Allow a 1-for-1 single-word spelling variation without penalty.
+		excessOverCore := lengths[i] - (medCore + 1)
+		if excessOverCore <= 0 || uncorroborated < 2 {
+			continue
+		}
+		fabricated := uncorroborated
+		if excessOverCore+1 < fabricated {
+			fabricated = excessOverCore + 1
+		}
+		cands[i].Score -= perWordPenalty * float64(fabricated)
+		if mode == ScoreCombined {
+			cands[i].Score = clamp01(cands[i].Score)
+		}
+	}
+}
+
+func normalizedWords(text string) []string {
+	raw := strings.Fields(text)
+	out := make([]string, 0, len(raw))
+	for _, w := range raw {
+		var b strings.Builder
+		for _, r := range w {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				b.WriteRune(unicode.ToLower(r))
+			}
+		}
+		if s := b.String(); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func clamp01(v float64) float64 {

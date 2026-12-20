@@ -144,6 +144,7 @@ func configureContext(ctx whisper.Context, cfg Config) error {
 	if cfg.InitialPrompt != "" {
 		ctx.SetInitialPrompt(cfg.InitialPrompt)
 	}
+	whisper.TuneSpeechParams(ctx, cfg.InitialPrompt != "", true)
 	return nil
 }
 
@@ -282,6 +283,9 @@ func (t *Transcriber) transcribeOnce(pcm []float32, beam int) ([]string, error) 
 		if err != nil {
 			break
 		}
+		if shouldDropNoSpeechSegment(ctx, seg) {
+			continue
+		}
 		if text := strings.TrimSpace(seg.Text); text != "" {
 			segments = append(segments, text)
 		}
@@ -289,6 +293,34 @@ func (t *Transcriber) transcribeOnce(pcm []float32, beam int) ([]string, error) 
 	segMs := time.Since(t1).Milliseconds()
 	log.Printf("transcriber: process=%dms segments=%dms beam=%d", processMs, segMs, beam)
 	return segments, nil
+}
+
+const (
+	noSpeechDropProbThold = 0.85
+	noSpeechMaxTextConf   = 0.60
+)
+
+func shouldDropNoSpeechSegment(ctx whisper.Context, seg whisper.Segment) bool {
+	if whisper.SegmentNoSpeechProb(ctx, seg.Num) < noSpeechDropProbThold {
+		return false
+	}
+	conf, ok := segmentTextConfidence(ctx, seg)
+	return !ok || conf < noSpeechMaxTextConf
+}
+
+func segmentTextConfidence(ctx whisper.Context, seg whisper.Segment) (float64, bool) {
+	var sum float64
+	var n int
+	for _, tok := range seg.Tokens {
+		if ctx.IsText(tok) {
+			sum += float64(tok.P)
+			n++
+		}
+	}
+	if n == 0 {
+		return 0, false
+	}
+	return sum / float64(n), true
 }
 
 // looksLikeFastMode heuristically detects whisper's degraded

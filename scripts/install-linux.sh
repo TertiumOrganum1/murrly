@@ -66,8 +66,13 @@ remove_legacy_service() {
 
 remove_legacy_service
 
-mkdir -p "$BIN_DIR" "$APP_DIR" "$INSTALL_DATA_DIR/models"
+mkdir -p "$BIN_DIR" "$APP_DIR" "$INSTALL_DATA_DIR/models" "$INSTALL_DATA_DIR/lib"
 install -m 0755 "$BIN_SRC" "$BIN_DEST"
+
+TRANSCRIBE_SO="$REPO_ROOT/third_party/transcribe.cpp/build-cuda/libtranscribe_bundle.so"
+if [[ -f "$TRANSCRIBE_SO" ]]; then
+	install -m 0755 "$TRANSCRIBE_SO" "$INSTALL_DATA_DIR/lib/libtranscribe_bundle.so"
+fi
 
 # The multi-inference variant picker, spawned by murrly via Ctrl+F11.
 # Optional: a single-model (count=1) install has no picker to run, but we
